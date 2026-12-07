@@ -1,0 +1,73 @@
+package main
+
+/*
+#include <stdint.h>
+#include <stdlib.h>
+#include "seq.h"
+*/
+import "C"
+
+import (
+	"unsafe"
+
+	"github.com/sagernet/gomobile/bind/seq"
+)
+
+//export DestroyRef
+func DestroyRef(refnum C.int32_t) {
+	seq.Delete(int32(refnum))
+}
+
+func encodeString(s string) C.nstring {
+	n := len(s)
+	if n == 0 {
+		return C.nstring{}
+	}
+	ptr := C.malloc(C.size_t(n))
+	if ptr == nil {
+		panic("encodeString: malloc failed")
+	}
+	copy(unsafe.Slice((*byte)(ptr), n), s)
+	return C.nstring{ptr: ptr, len: C.int32_t(n)}
+}
+
+func decodeString(str C.nstring) string {
+	if str.ptr == nil {
+		return ""
+	}
+	s := C.GoStringN((*C.char)(str.ptr), C.int(str.len))
+	C.free(str.ptr)
+	return s
+}
+
+func fromSlice(s []byte, cpy bool) C.nbyteslice {
+	if len(s) == 0 {
+		return C.nbyteslice{}
+	}
+	ptr := unsafe.Pointer(&s[0])
+	n := len(s)
+	if cpy {
+		nptr := C.malloc(C.size_t(n))
+		if nptr == nil {
+			panic("fromSlice: malloc failed")
+		}
+		copy(unsafe.Slice((*byte)(nptr), n), s)
+		ptr = nptr
+	}
+	return C.nbyteslice{ptr: ptr, len: C.int32_t(n)}
+}
+
+func toSlice(s C.nbyteslice, cpy bool) []byte {
+	if s.ptr == nil || s.len == 0 {
+		if cpy && s.ptr != nil {
+			C.free(s.ptr)
+		}
+		return nil
+	}
+	if cpy {
+		b := C.GoBytes(s.ptr, C.int(s.len))
+		C.free(s.ptr)
+		return b
+	}
+	return unsafe.Slice((*byte)(s.ptr), int(s.len))
+}

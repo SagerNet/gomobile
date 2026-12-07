@@ -167,6 +167,20 @@ func runBuildImpl(cmd *command) (*packages.Package, error) {
 		if err != nil {
 			return nil, err
 		}
+	case isWindowsPlatform(targets[0].platform):
+		if pkg.Name == "main" {
+			return nil, fmt.Errorf("-target=%s is only supported for gomobile bind", buildTarget)
+		}
+		for _, t := range targets {
+			env, err := windowsEnvForArch(t.arch)
+			if err != nil {
+				return nil, err
+			}
+			if err := goBuild(pkg.PkgPath, env); err != nil {
+				return nil, err
+			}
+		}
+		return pkg, nil
 	}
 
 	if !nmpkgs["github.com/sagernet/gomobile/app"] {
@@ -407,7 +421,7 @@ func parseBuildTarget(buildTarget string) ([]targetInfo, error) {
 		}
 	}
 
-	var isAndroid, isApple bool
+	var isAndroid, isApple, isWindows bool
 	for _, target := range strings.Split(buildTarget, ",") {
 		tuple := strings.SplitN(target, "/", 2)
 		platform := tuple[0]
@@ -417,11 +431,16 @@ func parseBuildTarget(buildTarget string) ([]targetInfo, error) {
 			isAndroid = true
 		} else if isApplePlatform(platform) {
 			isApple = true
+		} else if isWindowsPlatform(platform) {
+			isWindows = true
 		} else {
 			return nil, fmt.Errorf("unsupported platform: %q", platform)
 		}
 		if isAndroid && isApple {
 			return nil, fmt.Errorf(`cannot mix android and Apple platforms`)
+		}
+		if isWindows && (isAndroid || isApple) {
+			return nil, fmt.Errorf(`cannot mix windows and other platforms`)
 		}
 
 		if hasArch {

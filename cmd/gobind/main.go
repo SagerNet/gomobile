@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sagernet/gomobile/internal/importers"
@@ -24,11 +25,12 @@ import (
 )
 
 var (
-	lang          = flag.String("lang", "", "target languages for bindings, either java, go, or objc. If empty, all languages are generated.")
+	lang          = flag.String("lang", "", "target languages for bindings, either java, go, objc, or csharp. If empty, go, java, and objc are generated.")
 	outdir        = flag.String("outdir", "", "result will be written to the directory instead of stdout.")
 	javaPkg       = flag.String("javapkg", "", "custom Java package path prefix. Valid only with -lang=java.")
-	libname       = flag.String("libname", "gojni", "custom library name. Valid only with -lang=java.")
+	libname       = flag.String("libname", "", "custom library name. Valid only with -lang=java or -lang=csharp.")
 	prefix        = flag.String("prefix", "", "custom Objective-C name prefix. Valid only with -lang=objc.")
+	csNamespace   = flag.String("namespace", "", "custom C# namespace prefix. Valid only with -lang=csharp.")
 	bootclasspath = flag.String("bootclasspath", "", "Java bootstrap classpath.")
 	classpath     = flag.String("classpath", "", "Java classpath.")
 	tags          = flag.String("tags", "", "build tags.")
@@ -51,6 +53,10 @@ func run() {
 		langs = strings.Split(*lang, ",")
 	} else {
 		langs = []string{"go", "java", "objc"}
+	}
+	flat := slices.Contains(langs, "csharp")
+	if flat && (slices.Contains(langs, "java") || slices.Contains(langs, "objc")) {
+		log.Fatal("-lang=csharp cannot be combined with java or objc")
 	}
 
 	// We need to give appropriate environment variables like CC or CXX so that the returned packages no longer have errors.
@@ -154,10 +160,10 @@ func run() {
 	}
 	for _, l := range langs {
 		for i, pkg := range typePkgs {
-			genPkg(l, pkg, astPkgs[i], typePkgs, classes, otypes, *libname)
+			genPkg(l, pkg, astPkgs[i], typePkgs, classes, otypes, *libname, flat)
 		}
 		// Generate the error package and support files
-		genPkg(l, nil, nil, typePkgs, classes, otypes, *libname)
+		genPkg(l, nil, nil, typePkgs, classes, otypes, *libname, flat)
 	}
 }
 

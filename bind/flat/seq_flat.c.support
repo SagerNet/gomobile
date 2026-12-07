@@ -1,0 +1,32 @@
+#include "seq_flat.h"
+
+static go_seq_ref_fn _inc_ref_fn = NULL;
+static go_seq_ref_fn _dec_ref_fn = NULL;
+
+GOBIND_EXPORT void gobind_register_seq(go_seq_ref_fn inc_ref, go_seq_ref_fn dec_ref) {
+	_inc_ref_fn = inc_ref;
+	_dec_ref_fn = dec_ref;
+}
+
+void go_seq_inc_ref(int32_t refnum) {
+	if (_inc_ref_fn != NULL) {
+		_inc_ref_fn(refnum);
+	}
+}
+
+void go_seq_dec_ref(int32_t refnum) {
+	if (_dec_ref_fn != NULL) {
+		_dec_ref_fn(refnum);
+	}
+}
+
+GOBIND_EXPORT void *gobind_malloc(size_t size) {
+	if (size == 0) {
+		return NULL;
+	}
+	return malloc(size);
+}
+
+GOBIND_EXPORT void gobind_free(void *ptr) {
+	free(ptr);
+}

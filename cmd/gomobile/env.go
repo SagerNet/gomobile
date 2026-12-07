@@ -32,6 +32,10 @@ func isApplePlatform(platform string) bool {
 	return contains(applePlatforms, platform)
 }
 
+func isWindowsPlatform(platform string) bool {
+	return platform == "windows"
+}
+
 var applePlatforms = []string{"ios", "iossimulator", "macos", "maccatalyst", "tvos", "tvossimulator"}
 
 func platformArchs(platform string) []string {
@@ -48,6 +52,8 @@ func platformArchs(platform string) []string {
 		return []string{"arm64", "amd64"}
 	case "android":
 		return []string{"arm", "arm64", "386", "amd64"}
+	case "windows":
+		return []string{"amd64", "arm64"}
 	default:
 		panic(fmt.Sprintf("unexpected platform: %s", platform))
 	}
@@ -72,6 +78,8 @@ func platformOS(platform string) string {
 		return "darwin"
 	case "tvos", "tvossimulator":
 		return "darwin"
+	case "windows":
+		return "windows"
 	default:
 		panic(fmt.Sprintf("unexpected platform: %s", platform))
 	}
@@ -105,6 +113,8 @@ func platformTags(platform string) []string {
 		// TODO(ydnar): remove tag "ios" when cgo supports Catalyst
 		// See golang.org/issues/47228
 		return []string{"ios", "macos", "maccatalyst"}
+	case "windows":
+		return nil
 	default:
 		panic(fmt.Sprintf("unexpected platform: %s", platform))
 	}
@@ -608,4 +618,62 @@ var ndk = ndkConfig{
 func xcodeAvailable() bool {
 	err := exec.Command("xcrun", "xcodebuild", "-version").Run()
 	return err == nil
+}
+
+func quoteCC(path string) string {
+	switch {
+	case strings.Contains(path, "'"):
+		return `"` + path + `"`
+	case strings.ContainsAny(path, " \t\""):
+		return "'" + path + "'"
+	default:
+		return path
+	}
+}
+
+func windowsEnvForArch(arch string) ([]string, error) {
+	var zigTarget, triple string
+	switch arch {
+	case "amd64":
+		zigTarget = "x86_64-windows-gnu"
+		triple = "x86_64-w64-mingw32"
+	case "arm64":
+		zigTarget = "aarch64-windows-gnu"
+		triple = "aarch64-w64-mingw32"
+	default:
+		return nil, fmt.Errorf("unsupported windows architecture: %s", arch)
+	}
+	env := []string{
+		"GOOS=windows",
+		"GOARCH=" + arch,
+		"CGO_ENABLED=1",
+	}
+	if zig, err := exec.LookPath("zig"); err == nil {
+		return append(env,
+			"CC="+quoteCC(zig)+" cc -target "+zigTarget,
+			"CXX="+quoteCC(zig)+" c++ -target "+zigTarget,
+		), nil
+	}
+	compilers := [][2]string{
+		{triple + "-clang", triple + "-clang++"},
+		{triple + "-gcc", triple + "-g++"},
+	}
+	if runtime.GOOS == "windows" && runtime.GOARCH == arch {
+		compilers = append(compilers, [2]string{"clang", "clang++"}, [2]string{"gcc", "g++"})
+	}
+	for _, compiler := range compilers {
+		cc, err := exec.LookPath(compiler[0])
+		if err != nil {
+			continue
+		}
+		env = append(env, "CC="+quoteCC(cc))
+		if cxx, err := exec.LookPath(compiler[1]); err == nil {
+			env = append(env, "CXX="+quoteCC(cxx))
+		}
+		return env, nil
+	}
+	if buildN {
+		return append(env, "CC=zig cc -target "+zigTarget, "CXX=zig c++ -target "+zigTarget), nil
+	}
+	return nil, fmt.Errorf("no C compiler for windows/%s: zig, %s-clang or %s-gcc was not found in PATH", arch, triple, triple)
 }

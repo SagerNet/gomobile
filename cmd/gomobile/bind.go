@@ -25,14 +25,14 @@ import (
 var cmdBind = &command{
 	run:   runBind,
 	Name:  "bind",
-	Usage: "[-target android|" + strings.Join(applePlatforms, "|") + "] [-bootclasspath <path>] [-classpath <path>] [-o output] [build flags] [package]",
-	Short: "build a library for Android and iOS",
+	Usage: "[-target android|" + strings.Join(applePlatforms, "|") + "|windows] [-bootclasspath <path>] [-classpath <path>] [-o output] [build flags] [package]",
+	Short: "build a library for Android, iOS, and Windows",
 	Long: `
 Bind generates language bindings for the package named by the import
 path, and compiles a library for the named target system.
 
-The -target flag takes either android (the default), or one or more
-comma-delimited Apple platforms (` + strings.Join(applePlatforms, ", ") + `).
+The -target flag takes either android (the default), windows, or one or
+more comma-delimited Apple platforms (` + strings.Join(applePlatforms, ", ") + `).
 
 For -target android, the bind command produces an AAR (Android ARchive)
 file that archives the precompiled Java API stub classes, the compiled
@@ -59,6 +59,20 @@ For Apple -target platforms, gomobile must be run on an OS X machine with
 Xcode installed. The generated Objective-C types can be prefixed with the
 -prefix flag.
 
+For -target windows, the bind command generates C# bindings and builds
+the shared library for amd64 and arm64, or a subset selected by e.g.
+-target=windows/arm64. The C compiler is zig, or <triple>-clang or
+<triple>-gcc such as the ones of llvm-mingw, found in PATH. If -o ends in
+'.nupkg', the output is a NuGet package built with the dotnet CLI, whose
+version is set by the -version flag (1.0.0 by default). Otherwise, -o
+names a directory that receives the C# sources, the shared libraries in
+runtimes/<rid>/native/<libname>.dll, and an MSBuild '<Package_name>.props'
+file that a C# project imports to compile the sources and copy the
+library of its runtime identifier. The output is '<Package_name>-windows'
+by default. The -namespace flag sets the C# namespace prefix, and the
+-libname flag the name of the shared library, which defaults to the
+package name prefixed with 'lib'. The C# project needs AllowUnsafeBlocks.
+
 For -target android, the -bootclasspath and -classpath flags are used to
 control the bootstrap classpath and the classpath for Go wrappers to Java
 classes.
@@ -84,17 +98,24 @@ func runBind(cmd *command) error {
 		return fmt.Errorf(`invalid -target=%q: %v`, buildTarget, err)
 	}
 
-	if isAndroidPlatform(targets[0].platform) {
-		if bindPrefix != "" {
-			return fmt.Errorf("-prefix is supported only for Apple targets")
-		}
+	switch {
+	case isAndroidPlatform(targets[0].platform):
 		if _, err := ndkRoot(targets[0]); err != nil {
 			return err
 		}
-	} else {
-		if bindJavaPkg != "" {
-			return fmt.Errorf("-javapkg is supported only for android target")
+	case isWindowsPlatform(targets[0].platform):
+		if _, err := windowsEnvForArch(targets[0].arch); err != nil {
+			return err
 		}
+	}
+	if bindPrefix != "" && !isApplePlatform(targets[0].platform) {
+		return fmt.Errorf("-prefix is supported only for Apple targets")
+	}
+	if bindJavaPkg != "" && !isAndroidPlatform(targets[0].platform) {
+		return fmt.Errorf("-javapkg is supported only for android target")
+	}
+	if bindNamespace != "" && !isWindowsPlatform(targets[0].platform) {
+		return fmt.Errorf("-namespace is supported only for windows target")
 	}
 
 	var gobind string
@@ -127,23 +148,29 @@ func runBind(cmd *command) error {
 
 	switch {
 	case isAndroidPlatform(targets[0].platform):
-		return goAndroidBind(bindLibName, gobind, pkgs, targets)
+		libName := bindLibName
+		if libName == "" {
+			libName = "gojni"
+		}
+		return goAndroidBind(libName, gobind, pkgs, targets)
 	case isApplePlatform(targets[0].platform):
 		if !xcodeAvailable() {
 			return fmt.Errorf("-target=%q requires Xcode", buildTarget)
 		}
 		return goAppleBind(gobind, pkgs, targets)
 	default:
-		return fmt.Errorf(`invalid -target=%q`, buildTarget)
+		return goWindowsBind(bindLibName, gobind, pkgs, targets)
 	}
 }
 
 var (
 	bindPrefix        string // -prefix
 	bindJavaPkg       string // -javapkg
+	bindNamespace     string // -namespace
 	bindClasspath     string // -classpath
 	bindBootClasspath string // -bootclasspath
 	bindLibName       string // -libname
+	bindVersion       string // -version
 )
 
 func init() {
@@ -152,9 +179,12 @@ func init() {
 		"specifies custom Java package path prefix. Valid only with -target=android.")
 	cmdBind.flag.StringVar(&bindPrefix, "prefix", "",
 		"custom Objective-C name prefix. Valid only with -target=ios.")
+	cmdBind.flag.StringVar(&bindNamespace, "namespace", "",
+		"custom C# namespace prefix. Valid only with -target=windows.")
 	cmdBind.flag.StringVar(&bindClasspath, "classpath", "", "The classpath for imported Java classes. Valid only with -target=android.")
 	cmdBind.flag.StringVar(&bindBootClasspath, "bootclasspath", "", "The bootstrap classpath for imported Java classes. Valid only with -target=android.")
-	cmdBind.flag.StringVar(&bindLibName, "libname", "gojni", "The name of the generated shared library. Valid only with -target=android.")
+	cmdBind.flag.StringVar(&bindLibName, "libname", "", "The name of the generated library. Valid only with -target=android or -target=windows.")
+	cmdBind.flag.StringVar(&bindVersion, "version", "", "The package version. Valid only with -target=windows and a .nupkg output.")
 }
 
 func bootClasspath() (string, error) {
@@ -219,6 +249,11 @@ func packagesConfig(t targetInfo) *packages.Config {
 	config := &packages.Config{}
 	// Add CGO_ENABLED=1 explicitly since Cgo is disabled when GOOS is different from host OS.
 	config.Env = append(os.Environ(), "GOARCH="+t.arch, "GOOS="+platformOS(t.platform), "CGO_ENABLED=1")
+	if isWindowsPlatform(t.platform) {
+		if env, err := windowsEnvForArch(t.arch); err == nil {
+			config.Env = append(os.Environ(), env...)
+		}
+	}
 	tags := append(buildTags[:], platformTags(t.platform)...)
 
 	if len(tags) > 0 {
