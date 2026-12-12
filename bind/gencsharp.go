@@ -564,20 +564,14 @@ func (g *CSharpGen) canStructImplementInterface(csStructName string, iface inter
 func (g *CSharpGen) genConstructorCSharp(csName string, f *types.Func) {
 	g.xmlDoc(g.docs[f.Name()].Doc())
 	sig := f.Type().(*types.Signature)
-	params := sig.Params()
 	res := sig.Results()
 
 	g.Printf("public %s(", csName)
-	for i := 0; i < params.Len(); i++ {
-		if i > 0 {
-			g.Printf(", ")
-		}
-		g.Printf("%s %s", g.csType(params.At(i).Type()), g.csParamName(params, i))
-	}
+	params := g.genCSharpParams(sig.Params())
 	g.Printf(")\n{\n")
 	g.Indent()
 
-	callArgs, fixedVars := g.genMarshalArgs(params, nil)
+	callArgs, fixedVars := g.genMarshalArgs(false, params...)
 	for _, fv := range fixedVars {
 		g.Printf("fixed (byte* %s = %s)\n{\n", fv.ptrVar, fv.argName)
 		g.Indent()
@@ -644,23 +638,8 @@ func (g *CSharpGen) genProperty(propName string, t types.Type, getSym, setSym st
 
 	g.Printf("set\n{\n")
 	g.Indent()
-	var setArgs []string
-	if !isStatic {
-		g.Printf("int __self = _handle.IncRefNum();\n")
-		setArgs = append(setArgs, "__self")
-	}
-	nativeSet := fmt.Sprintf("%s.%s", g.nativeClassName(), setSym)
-	switch {
-	case isStringType(t):
-		g.Printf("%s.AllocString(value, out void* __v_ptr, out int __v_len);\n", g.seqType("GoSeq"))
-		setArgs = append(setArgs, "__v_ptr", "__v_len")
-	case isBytesSlice(t):
-		g.Printf("%s.AllocBytes(value, out void* __v_ptr, out int __v_len);\n", g.seqType("GoSeq"))
-		setArgs = append(setArgs, "__v_ptr", "__v_len")
-	default:
-		setArgs = append(setArgs, g.marshalScalar("value", t))
-	}
-	g.Printf("%s(%s);\n", nativeSet, strings.Join(setArgs, ", "))
+	setArgs, _ := g.genMarshalArgs(!isStatic, csParam{name: "value", typ: t, copyBytes: true})
+	g.Printf("%s.%s(%s);\n", g.nativeClassName(), setSym, strings.Join(setArgs, ", "))
 	g.Outdent()
 	g.Printf("}\n")
 
@@ -668,32 +647,88 @@ func (g *CSharpGen) genProperty(propName string, t types.Type, getSym, setSym st
 	g.Printf("}\n\n")
 }
 
+type csParam struct {
+	name      string
+	typ       types.Type
+	copyBytes bool
+}
+
+func (g *CSharpGen) genCSharpParams(params *types.Tuple) []csParam {
+	args := make([]csParam, params.Len())
+	for i := range args {
+		if i > 0 {
+			g.Printf(", ")
+		}
+		args[i] = csParam{name: g.csParamName(params, i), typ: params.At(i).Type()}
+		g.Printf("%s %s", g.csType(args[i].typ), args[i].name)
+	}
+	return args
+}
+
 type fixedSliceVar struct {
 	ptrVar  string
 	argName string
 }
 
-func (g *CSharpGen) genMarshalArgs(params *types.Tuple, prefixArgs []string) ([]string, []fixedSliceVar) {
-	callArgs := append([]string{}, prefixArgs...)
+func (g *CSharpGen) genMarshalArgs(hasSelf bool, params ...csParam) ([]string, []fixedSliceVar) {
+	var callArgs, prepare, release []string
 	var fixedVars []fixedSliceVar
-	for i := 0; i < params.Len(); i++ {
-		t := params.At(i).Type()
-		pName := g.csParamName(params, i)
-		switch {
-		case isStringType(t):
-			ptrVar := fmt.Sprintf("__p%d_ptr", i)
-			lenVar := fmt.Sprintf("__p%d_len", i)
-			g.Printf("%s.AllocString(%s, out void* %s, out int %s);\n", g.seqType("GoSeq"), pName, ptrVar, lenVar)
-			callArgs = append(callArgs, ptrVar, lenVar)
-		case isBytesSlice(t):
-			ptrVar := fmt.Sprintf("__p%d_ptr", i)
-			fixedVars = append(fixedVars, fixedSliceVar{ptrVar: ptrVar, argName: pName})
-			callArgs = append(callArgs, ptrVar, fmt.Sprintf("%s?.Length ?? 0", pName))
-		default:
-			argVar := fmt.Sprintf("__p%d", i)
-			g.Printf("%s %s = %s;\n", g.csFlatType(t), argVar, g.marshalScalar(pName, t))
-			callArgs = append(callArgs, argVar)
+	seq := g.seqType("GoSeq")
+	ref := func(name, expr string) {
+		if len(release) == 0 {
+			g.Printf("int %s = %s;\n", name, expr)
+		} else {
+			g.Printf("int %s = %s.NullRefNum;\n", name, seq)
+			prepare = append(prepare, fmt.Sprintf("%s = %s;", name, expr))
 		}
+		release = append(release, fmt.Sprintf("%s.DiscardRefNum(%s);", seq, name))
+		callArgs = append(callArgs, name)
+	}
+	if hasSelf {
+		ref("__self", "_handle.IncRefNum()")
+	}
+	for i, param := range params {
+		name := fmt.Sprintf("__p%d", i)
+		t := param.typ
+		switch {
+		case isBytesSlice(t) && !param.copyBytes:
+			fixedVars = append(fixedVars, fixedSliceVar{ptrVar: name + "_ptr", argName: param.name})
+			callArgs = append(callArgs, name+"_ptr", param.name+"?.Length ?? 0")
+		case isBufferType(t):
+			alloc := "AllocString"
+			if isBytesSlice(t) {
+				alloc = "AllocBytes"
+			}
+			ptr, length := name+"_ptr", name+"_len"
+			if len(release) == 0 {
+				g.Printf("%s.%s(%s, out void* %s, out int %s);\n", seq, alloc, param.name, ptr, length)
+			} else {
+				g.Printf("void* %s = null;\nint %s;\n", ptr, length)
+				prepare = append(prepare, fmt.Sprintf("%s.%s(%s, out %s, out %s);", seq, alloc, param.name, ptr, length))
+			}
+			release = append(release, fmt.Sprintf("if (%s != null) %s.gobind_free(%s);", ptr, g.seqType("__GobindUniverseNative"), ptr))
+			callArgs = append(callArgs, ptr, length)
+		case isRefOrPointerType(t):
+			ref(name, g.marshalScalar(param.name, t))
+		default:
+			callArgs = append(callArgs, g.marshalScalar(param.name, t))
+		}
+	}
+	if len(prepare) > 0 {
+		g.Printf("try\n{\n")
+		g.Indent()
+		for _, line := range prepare {
+			g.Printf("%s\n", line)
+		}
+		g.Outdent()
+		g.Printf("}\ncatch\n{\n")
+		g.Indent()
+		for i := len(release) - 1; i >= 0; i-- {
+			g.Printf("%s\n", release[i])
+		}
+		g.Printf("throw;\n")
+		g.Outdent()
+		g.Printf("}\n")
 	}
 	return callArgs, fixedVars
 }
@@ -702,15 +737,10 @@ func (g *CSharpGen) marshalScalar(expr string, t types.Type) string {
 	if isBoolType(t) {
 		return fmt.Sprintf("(%s ? (byte)1 : (byte)0)", expr)
 	}
-	if isErrorType(t) {
+	if isRefOrPointerType(t) {
 		return fmt.Sprintf("%s.ToRefNum(%s)", g.seqType("GoSeq"), expr)
 	}
-	switch t.(type) {
-	case *types.Pointer, *types.Named:
-		return fmt.Sprintf("%s.ToRefNum(%s)", g.seqType("GoSeq"), expr)
-	default:
-		return expr
-	}
+	return expr
 }
 
 func (g *CSharpGen) unmarshalScalar(expr string, t types.Type) string {
@@ -755,27 +785,15 @@ func (g *CSharpGen) csMethodReturnType(res *types.Tuple) string {
 }
 
 func (g *CSharpGen) genCSharpMethod(mods, methodName, csSym string, sig *types.Signature, hasSelf bool) {
-	params := sig.Params()
 	res := sig.Results()
 	retType := g.csMethodReturnType(res)
 
 	g.Printf("%s %s %s(", mods, retType, methodName)
-	for i := 0; i < params.Len(); i++ {
-		if i > 0 {
-			g.Printf(", ")
-		}
-		g.Printf("%s %s", g.csType(params.At(i).Type()), g.csParamName(params, i))
-	}
+	params := g.genCSharpParams(sig.Params())
 	g.Printf(")\n{\n")
 	g.Indent()
 
-	var prefixArgs []string
-	if hasSelf {
-		g.Printf("int __self = _handle.IncRefNum();\n")
-		prefixArgs = append(prefixArgs, "__self")
-	}
-
-	callArgs, fixedVars := g.genMarshalArgs(params, prefixArgs)
+	callArgs, fixedVars := g.genMarshalArgs(hasSelf, params...)
 	nativeCall := fmt.Sprintf("%s.%s", g.nativeClassName(), csSym)
 
 	switch res.Len() {
@@ -918,14 +936,8 @@ func (g *CSharpGen) genInterfaceCSharp(iface interfaceInfo) {
 		}
 		g.xmlDoc(doc.Member(m.Name()))
 		sig := m.Type().(*types.Signature)
-		params := sig.Params()
 		g.Printf("%s %s(", g.csMethodReturnType(sig.Results()), m.Name())
-		for i := 0; i < params.Len(); i++ {
-			if i > 0 {
-				g.Printf(", ")
-			}
-			g.Printf("%s %s", g.csType(params.At(i).Type()), g.csParamName(params, i))
-		}
+		g.genCSharpParams(sig.Params())
 		g.Printf(");\n")
 	}
 	g.Outdent()

@@ -376,7 +376,15 @@ internal static unsafe partial class GoSeq
 		{
 			throw new global::System.OutOfMemoryException();
 		}
-		global::System.Text.Encoding.UTF8.GetBytes(global::System.MemoryExtensions.AsSpan(s), new global::System.Span<byte>(buf, byteLen));
+		try
+		{
+			global::System.Text.Encoding.UTF8.GetBytes(global::System.MemoryExtensions.AsSpan(s), new global::System.Span<byte>(buf, byteLen));
+		}
+		catch
+		{
+			__GobindUniverseNative.gobind_free(buf);
+			throw;
+		}
 		ptr = buf;
 		len = byteLen;
 	}
@@ -419,7 +427,15 @@ internal static unsafe partial class GoSeq
 		{
 			throw new global::System.OutOfMemoryException();
 		}
-		new global::System.ReadOnlySpan<byte>(data).CopyTo(new global::System.Span<byte>(buf, data.Length));
+		try
+		{
+			new global::System.ReadOnlySpan<byte>(data).CopyTo(new global::System.Span<byte>(buf, data.Length));
+		}
+		catch
+		{
+			__GobindUniverseNative.gobind_free(buf);
+			throw;
+		}
 		ptr = buf;
 		len = data.Length;
 	}
